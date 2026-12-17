@@ -18,7 +18,7 @@ jobs:
 
       # Installs pantry plus the pinned Zig and Bun from deps.yaml (pantry mirrors Zig dev builds).
       - name: Setup Pantry
-        uses: pantry-pm/pantry/packages/action@fe21b9517e2da3f63c53069845f0b31965bc92d8
+        uses: pantry-pm/pantry/packages/action@783f4276bbdb11c3c5b9e85010a84214c821848c
         with:
           version: 0.11.212
 
@@ -50,13 +50,16 @@ jobs:
           bun test ts
 
       - name: Create the GitHub release
-        uses: pantry-pm/pantry/packages/action@fe21b9517e2da3f63c53069845f0b31965bc92d8
+        uses: pantry-pm/pantry/packages/action@783f4276bbdb11c3c5b9e85010a84214c821848c
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           version: 0.11.212
           install: false
           release: true
           release-tag: ${{ github.ref_name }}
           release-changelog: auto
+          release-attach-changelog: both
           release-checksums: sha256
           release-token: ${{ secrets.GITHUB_TOKEN }}
           release-files: |
