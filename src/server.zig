@@ -63,12 +63,80 @@ pub const Ctx = struct {
     scratch: ?*arena_mod.Arena = null,
     stream: ?io.Stream = null,
     deadline: io.Deadline,
+    /// Where the request came from, when a worker runs the handler.
+    origin: ?Origin = null,
+    deferred: ?*Later = null,
+
+    const Origin = struct { worker: *Worker, conn: *Conn, slot: usize };
+
+    /// For a request whose answer would keep the worker from its other connections: the
+    /// handler returns at once, and whichever thread has the answer writes it to `res` of
+    /// what this gives and calls `finish`. Until then `req.body` stays where it is; the rest
+    /// of the request is gone when the handler returns, so what is needed of it is copied
+    /// first, into `allocator()`. The response the handler was given is not sent.
+    ///
+    /// Null when the answer has to be given now: the handler was called with no worker, or
+    /// there is no memory.
+    pub fn later(self: *Ctx) ?*Later {
+        if (self.deferred) |already| return already;
+        const origin = self.origin orelse return null;
+        const worker = origin.worker;
+        const gpa = worker.server.gpa;
+        const made = gpa.create(Later) catch return null;
+        made.* = .{
+            .arena = worker.spare_arenas.pop() orelse .init(gpa, .{ .cap_bytes = worker.server.config.arena_cap_bytes }),
+            .res = undefined,
+            .done = worker.done,
+            .conn = origin.conn,
+            .slot = origin.slot,
+        };
+        made.res = .{ .gpa = made.arena.allocator() };
+        self.deferred = made;
+        return made;
+    }
 
     /// True when the client disconnected or the deadline passed. Long loops
     /// call this every few thousand iterations.
     pub fn cancelled(self: *const Ctx) bool {
         return self.deadline.expired() or if (self.stream) |stream| stream.peerClosed() else false;
     }
+};
+
+/// An answer that is given after the handler has returned, by any thread. See `Ctx.later`.
+pub const Later = struct {
+    arena: arena_mod.Arena,
+    res: Response,
+    done: *Done,
+    conn: *Conn,
+    slot: usize,
+    total: usize = 0,
+    keep_alive: bool = false,
+    head_only: bool = false,
+    next: ?*Later = null,
+
+    /// Memory that lasts until the answer is sent.
+    pub fn allocator(self: *Later) Allocator {
+        return self.arena.allocator();
+    }
+
+    /// Sends `res`. Nothing of this may be touched afterwards. Every `Later` has to be
+    /// finished: a server that is stopping waits for each.
+    pub fn finish(self: *Later) void {
+        const done = self.done;
+        done.mutex.lock();
+        defer done.mutex.unlock();
+        self.next = done.head;
+        done.head = self;
+        // Under the lock, so that the pipe is not closed between the two.
+        done.pipe.wake();
+    }
+};
+
+/// The answers other threads have finished for one worker.
+const Done = struct {
+    mutex: io.Mutex = .{},
+    head: ?*Later = null,
+    pipe: io.Pipe,
 };
 
 pub const Handler = struct {
@@ -273,16 +341,21 @@ const Pending = struct {
 
 const Conn = struct {
     stream: io.Stream,
+    /// Where the worker keeps it.
+    slot: usize = 0,
     in: std.ArrayList(u8) = .empty,
     pending: Pending = .{},
     last_active_ns: u64,
     read_deadline: io.Deadline = .none,
     close_after_flush: bool = false,
     sent_continue: bool = false,
+    /// Its request is being answered by another thread: nothing is read or dropped meanwhile.
+    awaiting: bool = false,
 };
 
 const listener_token: u64 = std.math.maxInt(u64);
 const inbox_token: u64 = std.math.maxInt(u64) - 1;
+const done_token: u64 = std.math.maxInt(u64) - 2;
 
 /// Connections another thread accepted for a worker, and the pipe that tells it so.
 const Inbox = struct {
@@ -301,6 +374,7 @@ pub const Server = struct {
     /// that accepts them all, and where it leaves them for each worker.
     acceptor: ?std.Thread = null,
     inboxes: []Inbox = &.{},
+    dones: []Done = &.{},
     /// The bound port (useful when listening on port 0).
     port: u16 = 0,
 
@@ -323,6 +397,19 @@ pub const Server = struct {
         self.port = try first.?.port();
         var addr = self.config.address;
         addr.port = self.port;
+        self.dones = try self.gpa.alloc(Done, n);
+        {
+            var made: usize = 0;
+            errdefer {
+                for (self.dones[0..made]) |done| done.pipe.deinit();
+                self.gpa.free(self.dones);
+                self.dones = &.{};
+            }
+            for (self.dones) |*done| {
+                done.* = .{ .pipe = try io.Pipe.init() };
+                made += 1;
+            }
+        }
         if (!io.Listener.spreads) {
             self.inboxes = try self.gpa.alloc(Inbox, n);
             var made: usize = 0;
@@ -336,7 +423,7 @@ pub const Server = struct {
                 made += 1;
             }
             for (0..n) |i| {
-                var worker = try Worker.init(self, i, null, &self.inboxes[i]);
+                var worker = try Worker.init(self, i, null, &self.inboxes[i], &self.dones[i]);
                 errdefer worker.deinit();
                 self.threads.appendAssumeCapacity(try std.Thread.spawn(.{}, workerMain, .{worker}));
             }
@@ -351,7 +438,7 @@ pub const Server = struct {
                 first = null;
                 break :owned initial;
             } else try io.Listener.listen(addr, .{ .reuse_port = true, .nonblocking = true });
-            var worker = Worker.init(self, i, listener, null) catch |err| {
+            var worker = Worker.init(self, i, listener, null, &self.dones[i]) catch |err| {
                 listener.close();
                 return err;
             };
@@ -375,6 +462,14 @@ pub const Server = struct {
         }
         self.gpa.free(self.inboxes);
         self.inboxes = &.{};
+        for (self.dones) |*done| {
+            // Whoever finished last may still hold it.
+            done.mutex.lock();
+            done.mutex.unlock();
+            done.pipe.deinit();
+        }
+        self.gpa.free(self.dones);
+        self.dones = &.{};
     }
 
     /// Accepts every connection and leaves each for the next worker in turn.
@@ -410,6 +505,9 @@ const Worker = struct {
     id: usize,
     listener: ?io.Listener,
     inbox: ?*Inbox,
+    done: *Done,
+    /// Requests whose answers other threads have yet to finish.
+    outstanding: usize = 0,
     poller: io.Poller,
     arena: arena_mod.Arena,
     scratch: arena_mod.Arena,
@@ -418,17 +516,19 @@ const Worker = struct {
     free_slots: std.ArrayList(usize) = .empty,
     live: usize = 0,
 
-    fn init(server: *Server, id: usize, listener: ?io.Listener, inbox: ?*Inbox) !Worker {
+    fn init(server: *Server, id: usize, listener: ?io.Listener, inbox: ?*Inbox, done: *Done) !Worker {
         const poller = try io.Poller.init();
         errdefer poller.deinit();
         if (listener) |own| try poller.arm(own.fd, listener_token, .read);
         if (inbox) |from| try poller.arm(from.pipe.read_fd, inbox_token, .read);
+        try poller.arm(done.pipe.read_fd, done_token, .read);
         const memory: arena_mod.ArenaOptions = .{ .cap_bytes = server.config.arena_cap_bytes };
         return .{
             .server = server,
             .id = id,
             .listener = listener,
             .inbox = inbox,
+            .done = done,
             .poller = poller,
             .arena = .init(server.gpa, memory),
             .scratch = .init(server.gpa, memory),
@@ -462,7 +562,8 @@ const Worker = struct {
                     const config = self.server.config;
                     shutdown = io.Deadline.fromNowMs(config.drain_timeout_ms orelse config.idle_timeout_ms);
                 }
-                if (self.live == 0 or shutdown.?.expired()) return;
+                // An answer another thread still owes is waited for, whatever the time.
+                if (self.outstanding == 0 and (self.live == 0 or shutdown.?.expired())) return;
             }
             const ready = self.poller.wait(&events, sweep_ms) catch continue;
             for (ready) |ev| {
@@ -472,6 +573,10 @@ const Worker = struct {
                 }
                 if (ev.token == inbox_token) {
                     self.takeInbox();
+                    continue;
+                }
+                if (ev.token == done_token) {
+                    self.takeDone();
                     continue;
                 }
                 const slot: usize = @intCast(ev.token);
@@ -509,6 +614,72 @@ const Worker = struct {
         self.poller.arm(inbox.pipe.read_fd, inbox_token, .read) catch {};
     }
 
+    /// Sends the answers other threads have finished.
+    fn takeDone(self: *Worker) void {
+        const done = self.done;
+        done.pipe.drain();
+        done.mutex.lock();
+        var next = done.head;
+        done.head = null;
+        done.mutex.unlock();
+        while (next) |later| {
+            next = later.next;
+            self.complete(later);
+        }
+        self.poller.arm(done.pipe.read_fd, done_token, .read) catch {};
+    }
+
+    fn complete(self: *Worker, later: *Later) void {
+        const conn = later.conn;
+        const slot = later.slot;
+        const cfg = self.server.config;
+        self.outstanding -= 1;
+        conn.awaiting = false;
+        conn.last_active_ns = io.monotonicNs();
+        const a = later.arena.allocator();
+        if (later.arena.cap_exceeded) {
+            later.res = .{ .gpa = a, .status = 413 };
+            later.arena.cap_exceeded = false;
+        }
+        const keep = later.keep_alive and !self.server.stopping.load(.acquire);
+        const head_bytes: ?[]const u8 = writeHead(a, &later.res, keep) catch null;
+        const body: []const u8 = if (later.head_only) "" else later.res.body.items;
+        // The request leaves the buffer only now: its body was read from there until here.
+        const left = conn.in.items.len - later.total;
+        std.mem.copyForwards(u8, conn.in.items[0..left], conn.in.items[later.total..]);
+        conn.in.items.len = left;
+        conn.read_deadline = if (left == 0 or cfg.read_timeout_ms == 0) .none else .fromNowMs(cfg.read_timeout_ms);
+        if (!keep) {
+            conn.close_after_flush = true;
+            conn.in.clearRetainingCapacity();
+        }
+        // The answer's memory goes with the connection until the socket has taken it.
+        std.debug.assert(conn.pending.arena == null);
+        conn.pending.arena = later.arena;
+        self.server.gpa.destroy(later);
+        const head_now = head_bytes orelse return self.drop(slot, conn);
+        conn.pending.append(&.{ head_now, body });
+        if (!self.flush(conn)) {
+            conn.pending.count = 0;
+            return self.drop(slot, conn);
+        }
+        self.settle(slot, conn);
+    }
+
+    /// Answers what else is in the buffer, then waits for whatever the connection needs next.
+    fn settle(self: *Worker, slot: usize, conn: *Conn) void {
+        self.processRequests(conn) catch {
+            conn.close_after_flush = true;
+        };
+        if (conn.awaiting) return;
+        if (conn.pending.count != 0) {
+            self.poller.arm(conn.stream.fd, slot, .write) catch self.drop(slot, conn);
+            return;
+        }
+        if (conn.close_after_flush) return self.drop(slot, conn);
+        self.poller.arm(conn.stream.fd, slot, .read) catch self.drop(slot, conn);
+    }
+
     /// Makes a new connection one of this worker's.
     fn adopt(self: *Worker, stream: io.Stream) void {
         if (self.live >= self.server.config.max_connections_per_worker) return stream.close();
@@ -523,6 +694,7 @@ const Worker = struct {
             break :blk self.conns.items.len - 1;
         };
         self.conns.items[slot] = conn;
+        conn.slot = slot;
         self.live += 1;
         self.poller.arm(stream.fd, slot, .read) catch self.drop(slot, conn);
     }
@@ -544,13 +716,14 @@ const Worker = struct {
     fn closeAfterPending(self: *Worker) void {
         for (self.conns.items, 0..) |slot_conn, slot| if (slot_conn) |c| {
             c.close_after_flush = true;
-            if (c.pending.count == 0) self.drop(slot, c);
+            if (c.pending.count == 0 and !c.awaiting) self.drop(slot, c);
         };
     }
 
     fn sweepConnections(self: *Worker, now: u64) void {
         const limit = @as(u64, self.server.config.idle_timeout_ms) * std.time.ns_per_ms;
         for (self.conns.items, 0..) |slot_conn, slot| if (slot_conn) |c| {
+            if (c.awaiting) continue;
             if (!c.close_after_flush and c.pending.arena == null and now >= c.read_deadline.at_ns) {
                 self.expireRead(slot, c);
             } else if (now -| c.last_active_ns > limit) {
@@ -569,6 +742,7 @@ const Worker = struct {
     }
 
     fn service(self: *Worker, slot: usize, conn: *Conn, ev: io.Event) void {
+        if (conn.awaiting) return;
         conn.last_active_ns = io.monotonicNs();
         if (conn.pending.count != 0) {
             if (!self.flush(conn)) return self.drop(slot, conn);
@@ -585,15 +759,7 @@ const Worker = struct {
                 conn.close_after_flush = true;
             }
         }
-        self.processRequests(conn) catch {
-            conn.close_after_flush = true;
-        };
-        if (conn.pending.count != 0) {
-            self.poller.arm(conn.stream.fd, slot, .write) catch self.drop(slot, conn);
-            return;
-        }
-        if (conn.close_after_flush) return self.drop(slot, conn);
-        self.poller.arm(conn.stream.fd, slot, .read) catch self.drop(slot, conn);
+        self.settle(slot, conn);
     }
 
     /// Reads everything available. Returns false once the peer has closed.
@@ -623,7 +789,7 @@ const Worker = struct {
     /// Answers every complete request in the read buffer (pipelining).
     fn processRequests(self: *Worker, conn: *Conn) !void {
         const cfg = self.server.config;
-        while (conn.in.items.len > 0 and conn.pending.count == 0) {
+        while (conn.in.items.len > 0 and conn.pending.count == 0 and !conn.awaiting) {
             const head = parseHead(conn.in.items, cfg.max_header_bytes, cfg.max_body_bytes) catch |e| {
                 const status: u16 = switch (e) {
                     error.HeaderTooLarge => 431,
@@ -647,6 +813,7 @@ const Worker = struct {
             }
             conn.sent_continue = false;
             try self.handleOne(conn, head);
+            if (conn.awaiting) return;
             std.mem.copyForwards(u8, conn.in.items[0 .. conn.in.items.len - total], conn.in.items[total..]);
             conn.in.items.len -= total;
             conn.read_deadline = if (conn.in.items.len == 0 or cfg.read_timeout_ms == 0)
@@ -683,8 +850,17 @@ const Worker = struct {
             .scratch = &self.scratch,
             .stream = conn.stream,
             .deadline = if (self.server.config.request_timeout_ms) |ms| io.Deadline.fromNowMs(ms) else .none,
+            .origin = .{ .worker = self, .conn = conn, .slot = conn.slot },
         };
         self.server.handler.handle(self.server.handler.context, &ctx, &req, &res);
+        if (ctx.deferred) |later| {
+            later.total = head.head_len + head.content_length;
+            later.keep_alive = head.keep_alive;
+            later.head_only = req.method == .HEAD;
+            conn.awaiting = true;
+            self.outstanding += 1;
+            return;
+        }
         if (self.arena.cap_exceeded) {
             res = .{ .gpa = a, .status = 413 };
             self.arena.cap_exceeded = false;
@@ -952,6 +1128,95 @@ test "backpressure preserves arena bytes while the same worker serves another co
     const header_end = std.mem.indexOf(u8, response, "\r\n\r\n").? + 4;
     try testing.expectEqual(4 << 20, response.len - header_end);
     try testing.expect(std.mem.allEqual(u8, response[header_end..], 'x'));
+}
+
+const Slow = struct {
+    started: std.atomic.Value(u32) = .init(0),
+
+    const Job = struct { later: *Later, body: []const u8, path: []const u8 };
+
+    fn handle(context: *anyopaque, ctx: *Ctx, req: *const Request, res: *Response) void {
+        const self: *Slow = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, req.path, "/slow")) return res.writeBody("fast") catch {};
+        const later = ctx.later().?;
+        _ = self.started.fetchAdd(1, .monotonic);
+        // The body is read where it lies; the path is copied, since it is gone on return.
+        const path = later.allocator().dupe(u8, req.path) catch unreachable;
+        const thread = std.Thread.spawn(.{}, work, .{Job{ .later = later, .body = req.body, .path = path }}) catch unreachable;
+        thread.detach();
+        // What is written here is not what is sent.
+        res.writeBody("never") catch {};
+    }
+
+    fn work(job: Job) void {
+        io.sleepMs(150);
+        const res = &job.later.res;
+        res.status = 201;
+        res.addHeader("X-From: another thread") catch {};
+        res.writeBody(job.path) catch {};
+        res.writeBody(":") catch {};
+        res.writeBody(job.body) catch {};
+        job.later.finish();
+    }
+};
+
+test "an answer given later by another thread does not hold up the worker" {
+    var slow: Slow = .{};
+    // One worker: were it to wait for the slow answer, nothing else would be answered.
+    var server = Server.init(testing.allocator, .{ .threads = 1, .address = .loopback_any_port }, .{ .context = &slow, .handle = Slow.handle });
+    try server.start();
+    defer server.stop();
+    const first = try io.Stream.connect(.loopback(server.port));
+    defer first.close();
+    const second = try io.Stream.connect(.loopback(server.port));
+    defer second.close();
+    // Two requests at once on the first connection: the second waits its turn behind the slow one.
+    try first.writeAll("POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloGET /after HTTP/1.1\r\nHost: x\r\n\r\n");
+    while (slow.started.load(.monotonic) == 0) io.sleepMs(1);
+    const began = io.monotonicNs();
+    var buf: [512]u8 = undefined;
+    try second.writeAll("GET /fast HTTP/1.1\r\nHost: x\r\n\r\n");
+    const quick = try readResponse(second, &buf);
+    try testing.expect(std.mem.endsWith(u8, quick, "fast"));
+    try testing.expect(io.monotonicNs() - began < 100 * std.time.ns_per_ms);
+
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    const deadline = io.Deadline.fromNowMs(5000);
+    while (std.mem.count(u8, got.items, "HTTP/1.1 ") < 2 or !std.mem.endsWith(u8, got.items, "fast")) {
+        try testing.expect(!deadline.expired());
+        const n = first.read(&buf) catch |err| switch (err) {
+            error.WouldBlock => {
+                io.sleepMs(1);
+                continue;
+            },
+            else => return err,
+        };
+        try testing.expect(n != 0);
+        try got.appendSlice(testing.allocator, buf[0..n]);
+    }
+    try testing.expect(io.monotonicNs() - began >= 100 * std.time.ns_per_ms);
+    try testing.expect(std.mem.startsWith(u8, got.items, "HTTP/1.1 201 "));
+    try testing.expect(std.mem.indexOf(u8, got.items, "X-From: another thread\r\n") != null);
+    const slow_at = std.mem.indexOf(u8, got.items, "/slow:hello").?;
+    const after_at = std.mem.indexOf(u8, got.items, "HTTP/1.1 200 ").?;
+    try testing.expect(slow_at < after_at);
+    try testing.expect(std.mem.indexOf(u8, got.items, "never") == null);
+}
+
+test "a server that stops waits for the answers other threads owe" {
+    var slow: Slow = .{};
+    var server = Server.init(testing.allocator, .{ .threads = 1, .address = .loopback_any_port }, .{ .context = &slow, .handle = Slow.handle });
+    try server.start();
+    const stream = try io.Stream.connect(.loopback(server.port));
+    defer stream.close();
+    try stream.writeAll("POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi");
+    while (slow.started.load(.monotonic) == 0) io.sleepMs(1);
+    server.stop();
+    var buf: [512]u8 = undefined;
+    const answer = try readResponse(stream, &buf);
+    try testing.expect(std.mem.endsWith(u8, answer, "/slow:hi"));
+    try testing.expect(std.mem.indexOf(u8, answer, "Connection: close") != null);
 }
 
 test "connections are spread over the workers" {

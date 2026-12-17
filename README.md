@@ -2,8 +2,9 @@
 
 An HTTP/1.1 server library in Zig, built for services that answer in microseconds.
 
-- **One event loop per worker thread.** Every worker has its own `SO_REUSEPORT` listener and readiness poller (kqueue on macOS, epoll on Linux); the kernel spreads connections across workers and nothing is handed between threads.
+- **One event loop per worker thread**, each with its own readiness poller (kqueue on macOS, epoll on Linux). On Linux every worker has its own `SO_REUSEPORT` listener and the kernel spreads connections across them. macOS gives every connection to one such listener, so there one thread accepts and gives each worker its turn.
 - **Handlers run to completion** on the worker that read the request. A handler gets the request, a response to fill, a per-request arena and a deadline.
+- **Slow answers can be given later.** A handler that would keep its worker from the other connections calls `ctx.later()`, returns, and lets any thread fill in the response and `finish()` it. The request body stays in place until then, and requests behind it on the same connection wait their turn.
 - **Requests are parsed in place** from the connection's read buffer. Keep-alive and pipelining are supported, with `Expect: 100-continue`.
 - **Responses are written with `writev`** straight from arena memory. A response the socket cannot take at once keeps its arena until the last byte is sent, while the worker goes on with other connections.
 - **No allocation once warm:** a worker that has seen its largest request does not call the backing allocator again. A byte cap per request turns a runaway request into a 413.
