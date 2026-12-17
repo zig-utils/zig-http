@@ -255,6 +255,17 @@ pub const Listener = struct {
     }
 
     /// The bound port (useful after listening on port 0).
+    /// Whether the kernel spreads new connections over the sockets bound to one port with
+    /// SO_REUSEPORT. Linux does. macOS gives every connection to one of them, so there the
+    /// threads that accept share one socket instead: see `share`.
+    pub const spreads = is_linux;
+
+    /// Another handle on the same listening socket, for another thread to accept from. Each
+    /// is closed on its own.
+    pub fn share(self: Listener) Error!Listener {
+        return .{ .fd = try checkInt(c.dup(self.fd)) };
+    }
+
     pub fn port(self: Listener) Error!u16 {
         var sa: c.sockaddr.in = undefined;
         var len: c.socklen_t = @sizeOf(c.sockaddr.in);

@@ -296,7 +296,8 @@ pub const Server = struct {
         return .{ .gpa = gpa, .config = config, .handler = handler };
     }
 
-    /// Starts the workers. Each binds its own SO_REUSEPORT listener.
+    /// Starts the workers. Each binds its own SO_REUSEPORT listener where the kernel spreads
+    /// connections over them, and accepts from one shared listener where it does not.
     pub fn start(self: *Server) !void {
         if (self.threads.items.len != 0) return error.AlreadyRunning;
         const n = if (self.config.threads == 0) std.Thread.getCpuCount() catch 1 else self.config.threads;
@@ -309,11 +310,18 @@ pub const Server = struct {
         self.port = try first.?.port();
         var addr = self.config.address;
         addr.port = self.port;
+        // The first worker's listener, which stays open while the others are made.
+        const origin = first.?;
         for (0..n) |i| {
             const listener = if (first) |initial| owned: {
                 first = null;
                 break :owned initial;
-            } else try io.Listener.listen(addr, .{ .reuse_port = true, .nonblocking = true });
+            } else if (io.Listener.spreads)
+                try io.Listener.listen(addr, .{ .reuse_port = true, .nonblocking = true })
+            else
+                // Where the kernel would hand every connection to one of the sockets, the
+                // workers take turns at one queue.
+                try origin.share();
             var worker = Worker.init(self, i, listener) catch |err| {
                 listener.close();
                 return err;
@@ -873,6 +881,33 @@ test "backpressure preserves arena bytes while the same worker serves another co
     const header_end = std.mem.indexOf(u8, response, "\r\n\r\n").? + 4;
     try testing.expectEqual(4 << 20, response.len - header_end);
     try testing.expect(std.mem.allEqual(u8, response[header_end..], 'x'));
+}
+
+test "connections are spread over the workers" {
+    const Seen = struct {
+        by_worker: [4]std.atomic.Value(u32) = @splat(.init(0)),
+
+        fn handle(context: *anyopaque, ctx: *Ctx, _: *const Request, res: *Response) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            _ = self.by_worker[ctx.worker_id].fetchAdd(1, .monotonic);
+            // Long enough that one worker cannot take every connection before the others wake.
+            io.sleepMs(2);
+            res.writeBody("ok") catch {};
+        }
+    };
+    var seen: Seen = .{};
+    var server = Server.init(testing.allocator, .{ .threads = 4, .address = .loopback_any_port }, .{ .context = &seen, .handle = Seen.handle });
+    try server.start();
+    defer server.stop();
+    var streams: [48]io.Stream = undefined;
+    for (&streams) |*stream| stream.* = try io.Stream.connect(.loopback(server.port));
+    defer for (streams) |stream| stream.close();
+    for (streams) |stream| try stream.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    var buf: [256]u8 = undefined;
+    for (streams) |stream| _ = try readResponse(stream, &buf);
+    var busy: usize = 0;
+    for (&seen.by_worker) |*count| busy += @intFromBool(count.load(.monotonic) > 0);
+    try testing.expect(busy >= 2);
 }
 
 test "worker serves warmed keep-alive requests with zero backing allocations" {
