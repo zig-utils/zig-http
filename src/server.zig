@@ -422,7 +422,10 @@ const Worker = struct {
 
     fn acceptAll(self: *Worker) void {
         const l = self.listener orelse return;
-        for (0..64) |_| {
+        // From a listener shared with the other workers one connection is taken at a time:
+        // every worker is woken for it, and whoever wakes first would otherwise take them all.
+        const most: usize = if (io.Listener.spreads) 64 else 1;
+        for (0..most) |_| {
             if (self.server.stopping.load(.acquire)) break;
             const stream = l.accept() catch |e| switch (e) {
                 error.WouldBlock => break,
@@ -890,8 +893,6 @@ test "connections are spread over the workers" {
         fn handle(context: *anyopaque, ctx: *Ctx, _: *const Request, res: *Response) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             _ = self.by_worker[ctx.worker_id].fetchAdd(1, .monotonic);
-            // Long enough that one worker cannot take every connection before the others wake.
-            io.sleepMs(2);
             res.writeBody("ok") catch {};
         }
     };
@@ -900,14 +901,20 @@ test "connections are spread over the workers" {
     try server.start();
     defer server.stop();
     var streams: [48]io.Stream = undefined;
+    // All at once, as a client with many connections opens them.
     for (&streams) |*stream| stream.* = try io.Stream.connect(.loopback(server.port));
     defer for (streams) |stream| stream.close();
-    for (streams) |stream| try stream.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     var buf: [256]u8 = undefined;
-    for (streams) |stream| _ = try readResponse(stream, &buf);
-    var busy: usize = 0;
-    for (&seen.by_worker) |*count| busy += @intFromBool(count.load(.monotonic) > 0);
-    try testing.expect(busy >= 2);
+    for (0..4) |_| {
+        for (streams) |stream| try stream.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        for (streams) |stream| _ = try readResponse(stream, &buf);
+    }
+    // No worker is left with nothing, and none has most of the work.
+    for (&seen.by_worker) |*count| {
+        const share = count.load(.monotonic);
+        try testing.expect(share > 0);
+        try testing.expect(share < 48 * 4 * 3 / 4);
+    }
 }
 
 test "worker serves warmed keep-alive requests with zero backing allocations" {
