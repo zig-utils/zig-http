@@ -256,15 +256,9 @@ pub const Listener = struct {
 
     /// The bound port (useful after listening on port 0).
     /// Whether the kernel spreads new connections over the sockets bound to one port with
-    /// SO_REUSEPORT. Linux does. macOS gives every connection to one of them, so there the
-    /// threads that accept share one socket instead: see `share`.
+    /// SO_REUSEPORT. Linux does. macOS gives every connection to one of them, so there one
+    /// thread accepts and deals the connections out.
     pub const spreads = is_linux;
-
-    /// Another handle on the same listening socket, for another thread to accept from. Each
-    /// is closed on its own.
-    pub fn share(self: Listener) Error!Listener {
-        return .{ .fd = try checkInt(c.dup(self.fd)) };
-    }
 
     pub fn port(self: Listener) Error!u16 {
         var sa: c.sockaddr.in = undefined;
@@ -421,6 +415,40 @@ pub const Event = struct {
     readable: bool,
     writable: bool,
     hangup: bool,
+};
+
+/// A way to wake a thread that waits in a poller: the reading end is armed there.
+pub const Pipe = struct {
+    read_fd: c.fd_t,
+    write_fd: c.fd_t,
+
+    pub fn init() Error!Pipe {
+        var fds: [2]c.fd_t = undefined;
+        _ = try checkInt(c.pipe(&fds));
+        errdefer {
+            _ = c.close(fds[0]);
+            _ = c.close(fds[1]);
+        }
+        try setFdNonblocking(fds[0]);
+        try setFdNonblocking(fds[1]);
+        return .{ .read_fd = fds[0], .write_fd = fds[1] };
+    }
+
+    pub fn deinit(self: Pipe) void {
+        _ = c.close(self.read_fd);
+        _ = c.close(self.write_fd);
+    }
+
+    /// A pipe that is full has woken its reader already.
+    pub fn wake(self: Pipe) void {
+        const byte = [1]u8{1};
+        _ = c.write(self.write_fd, &byte, 1);
+    }
+
+    pub fn drain(self: Pipe) void {
+        var buf: [64]u8 = undefined;
+        while (c.read(self.read_fd, &buf, buf.len) > 0) {}
+    }
 };
 
 pub const Poller = struct {

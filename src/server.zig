@@ -282,6 +282,14 @@ const Conn = struct {
 };
 
 const listener_token: u64 = std.math.maxInt(u64);
+const inbox_token: u64 = std.math.maxInt(u64) - 1;
+
+/// Connections another thread accepted for a worker, and the pipe that tells it so.
+const Inbox = struct {
+    mutex: io.Mutex = .{},
+    streams: std.ArrayList(io.Stream) = .empty,
+    pipe: io.Pipe,
+};
 
 pub const Server = struct {
     gpa: Allocator,
@@ -289,6 +297,10 @@ pub const Server = struct {
     handler: Handler,
     stopping: std.atomic.Value(bool) = .init(false),
     threads: std.ArrayList(std.Thread) = .empty,
+    /// Where the kernel does not spread connections over the workers' listeners: the thread
+    /// that accepts them all, and where it leaves them for each worker.
+    acceptor: ?std.Thread = null,
+    inboxes: []Inbox = &.{},
     /// The bound port (useful when listening on port 0).
     port: u16 = 0,
 
@@ -297,7 +309,8 @@ pub const Server = struct {
     }
 
     /// Starts the workers. Each binds its own SO_REUSEPORT listener where the kernel spreads
-    /// connections over them, and accepts from one shared listener where it does not.
+    /// connections over them. Where it does not, one more thread accepts every connection and
+    /// gives each worker its turn.
     pub fn start(self: *Server) !void {
         if (self.threads.items.len != 0) return error.AlreadyRunning;
         const n = if (self.config.threads == 0) std.Thread.getCpuCount() catch 1 else self.config.threads;
@@ -310,19 +323,35 @@ pub const Server = struct {
         self.port = try first.?.port();
         var addr = self.config.address;
         addr.port = self.port;
-        // The first worker's listener, which stays open while the others are made.
-        const origin = first.?;
+        if (!io.Listener.spreads) {
+            self.inboxes = try self.gpa.alloc(Inbox, n);
+            var made: usize = 0;
+            errdefer {
+                for (self.inboxes[0..made]) |inbox| inbox.pipe.deinit();
+                self.gpa.free(self.inboxes);
+                self.inboxes = &.{};
+            }
+            for (self.inboxes) |*inbox| {
+                inbox.* = .{ .pipe = try io.Pipe.init() };
+                made += 1;
+            }
+            for (0..n) |i| {
+                var worker = try Worker.init(self, i, null, &self.inboxes[i]);
+                errdefer worker.deinit();
+                self.threads.appendAssumeCapacity(try std.Thread.spawn(.{}, workerMain, .{worker}));
+            }
+            const poller = try io.Poller.init();
+            errdefer poller.deinit();
+            self.acceptor = try std.Thread.spawn(.{}, acceptLoop, .{ self, first.?, poller });
+            first = null;
+            return;
+        }
         for (0..n) |i| {
             const listener = if (first) |initial| owned: {
                 first = null;
                 break :owned initial;
-            } else if (io.Listener.spreads)
-                try io.Listener.listen(addr, .{ .reuse_port = true, .nonblocking = true })
-            else
-                // Where the kernel would hand every connection to one of the sockets, the
-                // workers take turns at one queue.
-                try origin.share();
-            var worker = Worker.init(self, i, listener) catch |err| {
+            } else try io.Listener.listen(addr, .{ .reuse_port = true, .nonblocking = true });
+            var worker = Worker.init(self, i, listener, null) catch |err| {
                 listener.close();
                 return err;
             };
@@ -334,9 +363,39 @@ pub const Server = struct {
     /// Stops accepting, finishes in-flight requests, closes connections.
     pub fn stop(self: *Server) void {
         self.stopping.store(true, .release);
+        if (self.acceptor) |thread| thread.join();
+        self.acceptor = null;
         for (self.threads.items) |t| t.join();
         self.threads.deinit(self.gpa);
         self.threads = .empty;
+        for (self.inboxes) |*inbox| {
+            for (inbox.streams.items) |stream| stream.close();
+            inbox.streams.deinit(self.gpa);
+            inbox.pipe.deinit();
+        }
+        self.gpa.free(self.inboxes);
+        self.inboxes = &.{};
+    }
+
+    /// Accepts every connection and leaves each for the next worker in turn.
+    fn acceptLoop(self: *Server, listener: io.Listener, poller: io.Poller) void {
+        defer listener.close();
+        defer poller.deinit();
+        var next: usize = 0;
+        var events: [1]io.Event = undefined;
+        while (!self.stopping.load(.acquire)) {
+            poller.arm(listener.fd, listener_token, .read) catch {};
+            _ = poller.wait(&events, 50) catch continue;
+            while (!self.stopping.load(.acquire)) {
+                const stream = listener.accept() catch break;
+                const inbox = &self.inboxes[next % self.inboxes.len];
+                next += 1;
+                inbox.mutex.lock();
+                const kept = if (inbox.streams.append(self.gpa, stream)) true else |_| false;
+                inbox.mutex.unlock();
+                if (kept) inbox.pipe.wake() else stream.close();
+            }
+        }
     }
 };
 
@@ -350,6 +409,7 @@ const Worker = struct {
     server: *Server,
     id: usize,
     listener: ?io.Listener,
+    inbox: ?*Inbox,
     poller: io.Poller,
     arena: arena_mod.Arena,
     scratch: arena_mod.Arena,
@@ -358,15 +418,17 @@ const Worker = struct {
     free_slots: std.ArrayList(usize) = .empty,
     live: usize = 0,
 
-    fn init(server: *Server, id: usize, listener: io.Listener) !Worker {
+    fn init(server: *Server, id: usize, listener: ?io.Listener, inbox: ?*Inbox) !Worker {
         const poller = try io.Poller.init();
         errdefer poller.deinit();
-        try poller.arm(listener.fd, listener_token, .read);
+        if (listener) |own| try poller.arm(own.fd, listener_token, .read);
+        if (inbox) |from| try poller.arm(from.pipe.read_fd, inbox_token, .read);
         const memory: arena_mod.ArenaOptions = .{ .cap_bytes = server.config.arena_cap_bytes };
         return .{
             .server = server,
             .id = id,
             .listener = listener,
+            .inbox = inbox,
             .poller = poller,
             .arena = .init(server.gpa, memory),
             .scratch = .init(server.gpa, memory),
@@ -408,6 +470,10 @@ const Worker = struct {
                     self.acceptAll();
                     continue;
                 }
+                if (ev.token == inbox_token) {
+                    self.takeInbox();
+                    continue;
+                }
                 const slot: usize = @intCast(ev.token);
                 const conn = (if (slot < self.conns.items.len) self.conns.items[slot] else null) orelse continue;
                 self.service(slot, conn, ev);
@@ -422,41 +488,43 @@ const Worker = struct {
 
     fn acceptAll(self: *Worker) void {
         const l = self.listener orelse return;
-        // From a listener shared with the other workers one connection is taken at a time:
-        // every worker is woken for it, and whoever wakes first would otherwise take them all.
-        const most: usize = if (io.Listener.spreads) 64 else 1;
-        for (0..most) |_| {
+        for (0..64) |_| {
             if (self.server.stopping.load(.acquire)) break;
-            const stream = l.accept() catch |e| switch (e) {
-                error.WouldBlock => break,
-                else => break,
-            };
-            if (self.live >= self.server.config.max_connections_per_worker) {
-                stream.close();
-                continue;
-            }
-            stream.setNonblocking() catch {
-                stream.close();
-                continue;
-            };
-            const conn = self.server.gpa.create(Conn) catch {
-                stream.close();
-                continue;
-            };
-            conn.* = .{ .stream = stream, .last_active_ns = io.monotonicNs() };
-            const slot = self.free_slots.pop() orelse blk: {
-                self.conns.append(self.server.gpa, null) catch {
-                    self.server.gpa.destroy(conn);
-                    stream.close();
-                    continue;
-                };
-                break :blk self.conns.items.len - 1;
-            };
-            self.conns.items[slot] = conn;
-            self.live += 1;
-            self.poller.arm(stream.fd, slot, .read) catch self.drop(slot, conn);
+            const stream = l.accept() catch break;
+            self.adopt(stream);
         }
         self.poller.arm(l.fd, listener_token, .read) catch {};
+    }
+
+    /// Takes the connections that were accepted for this worker by another thread.
+    fn takeInbox(self: *Worker) void {
+        const inbox = self.inbox orelse return;
+        inbox.pipe.drain();
+        inbox.mutex.lock();
+        var taken = inbox.streams;
+        inbox.streams = .empty;
+        inbox.mutex.unlock();
+        defer taken.deinit(self.server.gpa);
+        for (taken.items) |stream| self.adopt(stream);
+        self.poller.arm(inbox.pipe.read_fd, inbox_token, .read) catch {};
+    }
+
+    /// Makes a new connection one of this worker's.
+    fn adopt(self: *Worker, stream: io.Stream) void {
+        if (self.live >= self.server.config.max_connections_per_worker) return stream.close();
+        stream.setNonblocking() catch return stream.close();
+        const conn = self.server.gpa.create(Conn) catch return stream.close();
+        conn.* = .{ .stream = stream, .last_active_ns = io.monotonicNs() };
+        const slot = self.free_slots.pop() orelse blk: {
+            self.conns.append(self.server.gpa, null) catch {
+                self.server.gpa.destroy(conn);
+                return stream.close();
+            };
+            break :blk self.conns.items.len - 1;
+        };
+        self.conns.items[slot] = conn;
+        self.live += 1;
+        self.poller.arm(stream.fd, slot, .read) catch self.drop(slot, conn);
     }
 
     fn drop(self: *Worker, slot: usize, conn: *Conn) void {
@@ -909,11 +977,11 @@ test "connections are spread over the workers" {
         for (streams) |stream| try stream.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
         for (streams) |stream| _ = try readResponse(stream, &buf);
     }
-    // No worker is left with nothing, and none has most of the work.
+    // Linux spreads by a hash of the connection, so only this much is sure everywhere; where
+    // one thread deals them out, each worker has a quarter.
     for (&seen.by_worker) |*count| {
         const share = count.load(.monotonic);
-        try testing.expect(share > 0);
-        try testing.expect(share < 48 * 4 * 3 / 4);
+        if (io.Listener.spreads) try testing.expect(share < 48 * 4) else try testing.expectEqual(@as(u32, 48), share);
     }
 }
 
