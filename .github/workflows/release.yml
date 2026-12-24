@@ -74,6 +74,17 @@ jobs:
         env:
           PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
 
+      - name: Publish the Zig package to the pantry registry
+        # What build.zig.zon files fetch: /zig/packages, apart from the package.json one above.
+        # A version that is there already is skipped, so a retry does not fail on it.
+        uses: pantry-pm/pantry/packages/action@783f4276bbdb11c3c5b9e85010a84214c821848c
+        with:
+          version: 0.11.212
+          install: false
+          publish: zig
+        env:
+          PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
+
       - name: Publish to npm
         # Opt in per repository: set the NPM_PUBLISH repository variable to `true` once the npm
         # package has trusted publishing configured (or an NPM_TOKEN secret for its first publish).
