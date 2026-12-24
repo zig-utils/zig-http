@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.2 (2026-12-23)
+
+[Compare changes](https://github.com/zig-utils/zig-http/compare/v0.1.1...v0.1.2)
+
+### Features
+
+- the handler says which origins may read an answer ([`3b34274`](https://github.com/zig-utils/zig-http/commit/3b342741dd598dcaea59f513e3faa7c0997be878))
+
 ## ✨ Features
 
 - answers given later, by another thread ([97c4b29](https://github.com/zig-utils/zig-http/commit/97c4b29)) _(by [Chris Breuer](https://github.com/chrisbbreuer))_

@@ -1,6 +1,6 @@
 {
   "name": "zig-http",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "HTTP/1.1 server library in Zig: one event loop per core, run-to-completion handlers",
   "license": "MIT",
   "repository": {
