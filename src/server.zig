@@ -41,6 +41,9 @@ pub const Request = struct {
 pub const Response = struct {
     status: u16 = 200,
     content_type: []const u8 = "application/json;charset=utf-8",
+    /// The `Access-Control-Allow-Origin` of the answer. Null leaves the header out, for a
+    /// handler that decides for itself which origins may read it.
+    allow_origin: ?[]const u8 = "*",
     /// Extra header lines, each "Name: value" without CRLF.
     extra_headers: std.ArrayList([]const u8) = .empty,
     body: std.ArrayList(u8) = .empty,
@@ -298,9 +301,9 @@ pub fn reason(status: u16) []const u8 {
 
 fn writeHead(arena: Allocator, res: *const Response, keep_alive: bool) Allocator.Error![]const u8 {
     var head: std.ArrayList(u8) = .empty;
-    try head.print(arena, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: {s}\r\n", .{
-        res.status, reason(res.status), res.content_type, res.body.items.len, if (keep_alive) "keep-alive" else "close",
-    });
+    try head.print(arena, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\n", .{ res.status, reason(res.status), res.content_type });
+    if (res.allow_origin) |origin| try head.print(arena, "Access-Control-Allow-Origin: {s}\r\n", .{origin});
+    try head.print(arena, "Content-Length: {d}\r\nConnection: {s}\r\n", .{ res.body.items.len, if (keep_alive) "keep-alive" else "close" });
     for (res.extra_headers.items) |h| {
         try head.appendSlice(arena, h);
         try head.appendSlice(arena, "\r\n");
@@ -996,6 +999,20 @@ test "query decoding" {
     try testing.expectEqualStrings("{\"a\":1}", q[0].value);
     try testing.expectEqualStrings("a b", q[3].value);
     try testing.expectEqualStrings("%zz", q[4].value);
+}
+
+test "the origins that may read an answer are the handler's to say" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var res = Response{ .gpa = arena };
+    try std.testing.expect(std.mem.indexOf(u8, try writeHead(arena, &res, true), "\r\nAccess-Control-Allow-Origin: *\r\n") != null);
+    res.allow_origin = "https://app.example.com";
+    try std.testing.expect(std.mem.indexOf(u8, try writeHead(arena, &res, true), "\r\nAccess-Control-Allow-Origin: https://app.example.com\r\n") != null);
+    res.allow_origin = null;
+    const head = try writeHead(arena, &res, true);
+    try std.testing.expect(std.mem.indexOf(u8, head, "Access-Control") == null);
+    try std.testing.expect(std.mem.endsWith(u8, head, "\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"));
 }
 
 test "server: keep-alive, pipelining, partial writes, limits" {
