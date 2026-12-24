@@ -68,20 +68,21 @@ jobs:
             dist/zig-http-lib-darwin-x64.tar.gz
             dist/zig-http-lib-darwin-arm64.tar.gz
 
-      - name: Publish to the pantry registry
-        # Registry versions are immutable; a retry verifies the existing payload instead of failing.
-        run: pantry publish --verify-existing --ignore-scripts
-        env:
-          PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
-
       - name: Publish the Zig package to the pantry registry
-        # What build.zig.zon files fetch: /zig/packages, apart from the package.json one above.
-        # A version that is there already is skipped, so a retry does not fail on it.
+        # What build.zig.zon files fetch: /zig/packages, apart from the package.json one below.
+        # First, because a version that is there already is skipped here, while a retry of the one
+        # below fails: macOS libraries differ from build to build.
         uses: pantry-pm/pantry/packages/action@783f4276bbdb11c3c5b9e85010a84214c821848c
         with:
           version: 0.11.212
           install: false
           publish: zig
+        env:
+          PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
+
+      - name: Publish to the pantry registry
+        # Registry versions are immutable; a retry passes only if it built the very same payload.
+        run: pantry publish --verify-existing --ignore-scripts
         env:
           PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
 
