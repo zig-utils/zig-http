@@ -12,9 +12,12 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
-        // Sockets, clocks and readiness polling go through libc.
+        // Sockets, clocks and readiness polling go through libc (and ws2_32 on Windows).
         .link_libc = true,
     });
+    if (target.result.os.tag == .windows) {
+        lib_mod.linkSystemLibrary("ws2_32", .{});
+    }
 
     // Executable.
     const exe = b.addExecutable(.{

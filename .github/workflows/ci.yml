@@ -8,7 +8,7 @@ on:
 
 env:
   # The one pinned toolchain. build.zig.zon, deps.yaml and the README name the same build.
-  ZIG_VERSION: '0.17.0-dev.1857+3c46da14d'
+  ZIG_VERSION: '0.17.1'
 
 jobs:
   pin:

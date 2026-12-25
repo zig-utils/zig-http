@@ -115,11 +115,86 @@ pub const Later = struct {
     total: usize = 0,
     keep_alive: bool = false,
     head_only: bool = false,
+    streamed: bool = false,
     next: ?*Later = null,
 
     /// Memory that lasts until the answer is sent.
     pub fn allocator(self: *Later) Allocator {
         return self.arena.allocator();
+    }
+
+    fn writeStreamAll(self: *Later, bytes: []const u8) io.Error!void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const n = self.conn.stream.write(bytes[off..]) catch |e| switch (e) {
+                error.WouldBlock => {
+                    io.sleepMs(1);
+                    continue;
+                },
+                else => return e,
+            };
+            if (n == 0) return error.BrokenPipe;
+            off += n;
+        }
+    }
+
+    /// Starts an HTTP/1.1 chunked Server-Sent Events (`text/event-stream`) response directly
+    /// from a background thread while the worker holds this connection awaiting.
+    pub fn beginSse(self: *Later, status: u16, allow_origin: ?[]const u8) io.Error!void {
+        var hdr_buf: [512]u8 = undefined;
+        const head = if (allow_origin) |origin|
+            std.fmt.bufPrint(
+                &hdr_buf,
+                "HTTP/1.1 {d} {s}\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: {s}\r\n\r\n",
+                .{ status, reason(status), origin },
+            ) catch return error.InvalidArgument
+        else
+            std.fmt.bufPrint(
+                &hdr_buf,
+                "HTTP/1.1 {d} {s}\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+                .{ status, reason(status) },
+            ) catch return error.InvalidArgument;
+        try self.writeStreamAll(head);
+        self.streamed = true;
+        self.keep_alive = false;
+    }
+
+    /// Writes one HTTP/1.1 chunked payload frame after `beginSse`.
+    pub fn writeChunk(self: *Later, payload: []const u8) io.Error!void {
+        if (payload.len == 0) return;
+        var len_buf: [32]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&len_buf, "{x}\r\n", .{payload.len}) catch return error.InvalidArgument;
+        try self.writeStreamAll(prefix);
+        try self.writeStreamAll(payload);
+        try self.writeStreamAll("\r\n");
+    }
+
+    /// Formats and immediately flushes one Server-Sent Event (`event:` optional, `data:` lines).
+    pub fn writeSseEvent(self: *Later, event_name: ?[]const u8, data: []const u8) io.Error!void {
+        var buf: std.ArrayList(u8) = .empty;
+        const a = self.allocator();
+        if (event_name) |ev| {
+            buf.appendSlice(a, "event: ") catch return error.OutOfMemory;
+            buf.appendSlice(a, ev) catch return error.OutOfMemory;
+            buf.append(a, '\n') catch return error.OutOfMemory;
+        }
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            buf.appendSlice(a, "data: ") catch return error.OutOfMemory;
+            buf.appendSlice(a, line) catch return error.OutOfMemory;
+            buf.append(a, '\n') catch return error.OutOfMemory;
+        }
+        buf.append(a, '\n') catch return error.OutOfMemory;
+        try self.writeChunk(buf.items);
+    }
+
+    /// Terminates a chunked SSE stream and hands the connection back to the worker to close.
+    pub fn finishStream(self: *Later) void {
+        if (self.streamed) {
+            self.writeStreamAll("0\r\n\r\n") catch {};
+        }
+        self.keep_alive = false;
+        self.finish();
     }
 
     /// Sends `res`. Nothing of this may be touched afterwards. Every `Later` has to be
@@ -430,7 +505,7 @@ pub const Server = struct {
                 errdefer worker.deinit();
                 self.threads.appendAssumeCapacity(try std.Thread.spawn(.{}, workerMain, .{worker}));
             }
-            const poller = try io.Poller.init();
+            var poller = try io.Poller.init();
             errdefer poller.deinit();
             self.acceptor = try std.Thread.spawn(.{}, acceptLoop, .{ self, first.?, poller });
             first = null;
@@ -476,7 +551,8 @@ pub const Server = struct {
     }
 
     /// Accepts every connection and leaves each for the next worker in turn.
-    fn acceptLoop(self: *Server, listener: io.Listener, poller: io.Poller) void {
+    fn acceptLoop(self: *Server, listener: io.Listener, initial_poller: io.Poller) void {
+        var poller = initial_poller;
         defer listener.close();
         defer poller.deinit();
         var next: usize = 0;
@@ -520,7 +596,7 @@ const Worker = struct {
     live: usize = 0,
 
     fn init(server: *Server, id: usize, listener: ?io.Listener, inbox: ?*Inbox, done: *Done) !Worker {
-        const poller = try io.Poller.init();
+        var poller = try io.Poller.init();
         errdefer poller.deinit();
         if (listener) |own| try poller.arm(own.fd, listener_token, .read);
         if (inbox) |from| try poller.arm(from.pipe.read_fd, inbox_token, .read);
@@ -639,6 +715,12 @@ const Worker = struct {
         self.outstanding -= 1;
         conn.awaiting = false;
         conn.last_active_ns = io.monotonicNs();
+        if (later.streamed) {
+            var arena = later.arena;
+            arena.deinit();
+            self.server.gpa.destroy(later);
+            return self.drop(slot, conn);
+        }
         const a = later.arena.allocator();
         if (later.arena.cap_exceeded) {
             later.res = .{ .gpa = a, .status = 413 };
@@ -952,7 +1034,7 @@ fn startEcho(server: *Server) !void {
 }
 
 fn readResponse(stream: io.Stream, buf: []u8) ![]const u8 {
-    const poller = try io.Poller.init();
+    var poller = try io.Poller.init();
     defer poller.deinit();
     const deadline = io.Deadline.fromNowMs(5000);
     var got: usize = 0;
@@ -1309,4 +1391,46 @@ test "worker serves warmed keep-alive requests with zero backing allocations" {
 fn rep(comptime ch: u8, comptime n: usize) *const [n]u8 {
     const a: [n]u8 = @splat(ch);
     return &a;
+}
+
+test "Later streams chunked Server-Sent Events incrementally" {
+    const SseHandler = struct {
+        fn run(later: *Later) void {
+            defer later.finishStream();
+            later.beginSse(200, "*") catch return;
+            later.writeSseEvent("delta", "{\"text\":\"hello \"}") catch return;
+            later.writeSseEvent("done", "{\"text\":\"hello world\"}") catch return;
+        }
+
+        fn handle(_: *anyopaque, ctx: *Ctx, _: *const Request, _: *Response) void {
+            const later = ctx.later() orelse return;
+            const t = std.Thread.spawn(.{}, run, .{later}) catch {
+                later.finish();
+                return;
+            };
+            t.detach();
+        }
+    };
+
+    var dummy: u8 = 0;
+    var server = Server.init(testing.allocator, .{ .threads = 1, .address = .loopback_any_port }, .{ .context = &dummy, .handle = SseHandler.handle });
+    try server.start();
+    defer server.stop();
+
+    const stream = try io.Stream.connect(.loopback(server.port));
+    defer stream.close();
+    try stream.writeAll("GET /sse HTTP/1.1\r\nHost: x\r\n\r\n");
+
+    var buf: [2048]u8 = undefined;
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = try stream.read(buf[got..]);
+        if (n == 0) break;
+        got += n;
+    }
+    const resp = buf[0..got];
+    try testing.expect(std.mem.indexOf(u8, resp, "Content-Type: text/event-stream") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "event: delta\ndata: {\"text\":\"hello \"}\n\n") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "event: done\ndata: {\"text\":\"hello world\"}\n\n") != null);
+    try testing.expect(std.mem.endsWith(u8, resp, "0\r\n\r\n"));
 }

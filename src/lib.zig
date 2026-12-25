@@ -2,7 +2,7 @@
 //! handlers that run to completion on the worker that read the request. See `server.zig`.
 const std = @import("std");
 
-pub const version = std.SemanticVersion{ .major = 0, .minor = 1, .patch = 0 };
+pub const version = std.SemanticVersion{ .major = 0, .minor = 1, .patch = 3 };
 
 pub const io = @import("io.zig");
 pub const arena = @import("arena.zig");

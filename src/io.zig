@@ -1,6 +1,5 @@
 //! The only file that talks to the operating system: clocks, sockets and readiness polling
-//! (kqueue on macOS, epoll on Linux), through `std.c`. The standard library's own versions of
-//! these move between Zig releases, so a toolchain change is dealt with here.
+//! (kqueue on macOS/FreeBSD, epoll on Linux, WSAPoll on Windows).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -8,9 +7,12 @@ const c = std.c;
 
 const is_linux = builtin.os.tag == .linux;
 const is_darwin = builtin.os.tag.isDarwin();
+const is_freebsd = builtin.os.tag == .freebsd;
+const is_bsd = is_darwin or is_freebsd;
+const is_windows = builtin.os.tag == .windows;
 
 comptime {
-    if (!is_linux and !is_darwin) @compileError("zig-http supports Linux and macOS");
+    if (!is_linux and !is_bsd and !is_windows) @compileError("zig-http supports Linux, macOS, FreeBSD, and Windows");
 }
 
 pub const Error = error{
@@ -29,6 +31,12 @@ pub const Error = error{
     OutOfBounds,
     Unexpected,
 };
+
+pub const Fd = if (is_windows) usize else c.fd_t;
+
+// ---------------------------------------------------------------------------
+// Platform-specific error mapping
+// ---------------------------------------------------------------------------
 
 fn fail(rc: anytype) Error {
     return failErrno(c.errno(rc));
@@ -70,16 +78,35 @@ const monotonic_clock: c.clockid_t = if (is_darwin) .UPTIME_RAW else .MONOTONIC;
 /// Nanoseconds on a clock that never goes backwards and does not count suspend
 /// on macOS. Only differences are meaningful.
 pub fn monotonicNs() u64 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(monotonic_clock, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    if (is_windows) {
+        var freq: i64 = 1;
+        var cnt: i64 = 0;
+        _ = WinNet.QueryPerformanceFrequency(&freq);
+        _ = WinNet.QueryPerformanceCounter(&cnt);
+        const hi = @as(u128, @intCast(cnt)) * std.time.ns_per_s;
+        return @intCast(hi / @as(u128, @intCast(if (freq > 0) freq else 1)));
+    } else {
+        var ts: c.timespec = undefined;
+        _ = c.clock_gettime(monotonic_clock, &ts);
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    }
 }
 
 /// Nanoseconds since the Unix epoch on the wall clock.
 pub fn wallNs() i64 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(.REALTIME, &ts);
-    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
+    if (is_windows) {
+        var ft: WinNet.FILETIME = .{ .low = 0, .high = 0 };
+        WinNet.GetSystemTimeAsFileTime(&ft);
+        const ticks: u64 = (@as(u64, ft.high) << 32) | ft.low;
+        // 100-ns intervals from 1601-01-01 to 1970-01-01
+        const epoch_diff: u64 = 116_444_736_000_000_000;
+        if (ticks < epoch_diff) return 0;
+        return @intCast((ticks - epoch_diff) * 100);
+    } else {
+        var ts: c.timespec = undefined;
+        _ = c.clock_gettime(.REALTIME, &ts);
+        return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
+    }
 }
 
 /// Seconds since the Unix epoch on the wall clock.
@@ -183,18 +210,10 @@ pub fn wakeAtomic(word: *const std.atomic.Value(u32)) void {
 }
 
 pub fn peakRssBytes() Error!u64 {
+    if (is_windows) return 0;
     var usage: c.rusage = undefined;
     _ = try checkInt(c.getrusage(c.rusage.SELF, &usage));
-    return @as(u64, @intCast(usage.maxrss)) * (if (is_linux) @as(u64, 1024) else 1);
-}
-
-fn writeAllFd(fd: c.fd_t, bytes: []const u8) Error!void {
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const rc = c.write(fd, bytes.ptr + done, bytes.len - done);
-        if (rc < 0 and c.errno(rc) == .INTR) continue;
-        done += try checkSize(rc);
-    }
+    return @as(u64, @intCast(usage.maxrss)) * (if (is_darwin) @as(u64, 1) else @as(u64, 1024));
 }
 
 pub const Address = struct {
@@ -212,10 +231,18 @@ pub const Address = struct {
         return .{ .ip = .{ 0, 0, 0, 0 }, .port = port };
     }
 
-    fn toSockaddr(self: Address) c.sockaddr.in {
+    fn toPosixSockaddr(self: Address) c.sockaddr.in {
         var sa: c.sockaddr.in = std.mem.zeroes(c.sockaddr.in);
-        if (is_darwin) sa.len = @sizeOf(c.sockaddr.in);
+        if (is_bsd) sa.len = @sizeOf(c.sockaddr.in);
         sa.family = c.AF.INET;
+        sa.port = std.mem.nativeToBig(u16, self.port);
+        sa.addr = @bitCast(self.ip);
+        return sa;
+    }
+
+    fn toWinSockaddr(self: Address) std.os.windows.ws2_32.sockaddr.in {
+        var sa: std.os.windows.ws2_32.sockaddr.in = std.mem.zeroes(std.os.windows.ws2_32.sockaddr.in);
+        sa.family = std.os.windows.ws2_32.AF.INET;
         sa.port = std.mem.nativeToBig(u16, self.port);
         sa.addr = @bitCast(self.ip);
         return sa;
@@ -229,113 +256,247 @@ pub const ListenOptions = struct {
     nonblocking: bool = false,
 };
 
-fn setOpt(fd: c.fd_t, level: i32, name: u32, value: c_int) Error!void {
+// ---------------------------------------------------------------------------
+// Windows Winsock2 helpers (compiled only on Windows)
+// ---------------------------------------------------------------------------
+
+const WinNet = if (is_windows) struct {
+    const ws = std.os.windows.ws2_32;
+    const SOCKET = usize;
+    const INVALID_SOCKET: SOCKET = ~@as(SOCKET, 0);
+    const POLLRDNORM: i16 = 0x0100;
+    const POLLWRNORM: i16 = 0x0010;
+    const POLLERR: i16 = 0x0001;
+    const POLLHUP: i16 = 0x0002;
+    const POLLNVAL: i16 = 0x0004;
+
+    const WSAPOLLFD = extern struct {
+        fd: SOCKET,
+        events: i16,
+        revents: i16,
+    };
+
+    const FILETIME = extern struct { low: u32, high: u32 };
+
+    extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(.winapi) i32;
+    extern "kernel32" fn QueryPerformanceCounter(*i64) callconv(.winapi) i32;
+    extern "kernel32" fn GetSystemTimeAsFileTime(*FILETIME) callconv(.winapi) void;
+    extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
+
+    extern "ws2_32" fn WSAStartup(u16, *[512]u8) callconv(.winapi) c_int;
+    extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
+    extern "ws2_32" fn socket(c_int, c_int, c_int) callconv(.winapi) SOCKET;
+    extern "ws2_32" fn bind(SOCKET, *const anyopaque, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn listen(SOCKET, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn accept(SOCKET, ?*anyopaque, ?*c_int) callconv(.winapi) SOCKET;
+    extern "ws2_32" fn connect(SOCKET, *const anyopaque, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn recv(SOCKET, [*]u8, c_int, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn send(SOCKET, [*]const u8, c_int, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn closesocket(SOCKET) callconv(.winapi) c_int;
+    extern "ws2_32" fn shutdown(SOCKET, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn setsockopt(SOCKET, c_int, c_int, [*]const u8, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn getsockname(SOCKET, *anyopaque, *c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn ioctlsocket(SOCKET, c_long, *u32) callconv(.winapi) c_int;
+    extern "ws2_32" fn WSAPoll([*]WSAPOLLFD, u32, c_int) callconv(.winapi) c_int;
+
+    var wsa_started: std.atomic.Value(bool) = .init(false);
+
+    fn ensureInit() void {
+        if (wsa_started.load(.acquire)) return;
+        var data: [512]u8 = undefined;
+        _ = WSAStartup(0x0202, &data);
+        wsa_started.store(true, .release);
+    }
+
+    fn lastErr() Error {
+        return switch (WSAGetLastError()) {
+            10035 => error.WouldBlock, // WSAEWOULDBLOCK
+            10053, 10054 => error.ConnectionReset, // WSAECONNABORTED, WSAECONNRESET
+            10061 => error.ConnectionRefused, // WSAECONNREFUSED
+            10048 => error.AddressInUse, // WSAEADDRINUSE
+            10013 => error.AccessDenied, // WSAEACCES
+            10004 => error.Interrupted, // WSAEINTR
+            10022 => error.InvalidArgument, // WSAEINVAL
+            else => error.Unexpected,
+        };
+    }
+
+    fn setNonblocking(sock: SOCKET) Error!void {
+        var mode: u32 = 1;
+        if (ioctlsocket(sock, @bitCast(@as(u32, 0x8004667E)), &mode) != 0) return lastErr();
+    }
+} else struct {};
+
+fn setOptPosix(fd: c.fd_t, level: i32, name: u32, value: c_int) Error!void {
     _ = try checkInt(c.setsockopt(fd, level, name, &value, @sizeOf(c_int)));
 }
 
-fn setFdNonblocking(fd: c.fd_t) Error!void {
+fn setFdNonblockingPosix(fd: c.fd_t) Error!void {
     const flags = try checkInt(c.fcntl(fd, c.F.GETFL));
     const nonblock: c_int = @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true })));
     _ = try checkInt(c.fcntl(fd, c.F.SETFL, flags | nonblock));
 }
 
 pub const Listener = struct {
-    fd: c.fd_t,
+    fd: Fd,
 
-    pub fn listen(address: Address, options: ListenOptions) Error!Listener {
-        const fd = try checkInt(c.socket(c.AF.INET, c.SOCK.STREAM, 0));
-        errdefer _ = c.close(fd);
-        try setOpt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, 1);
-        if (options.reuse_port) try setOpt(fd, c.SOL.SOCKET, c.SO.REUSEPORT, 1);
-        const sa = address.toSockaddr();
-        _ = try checkInt(c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.in)));
-        _ = try checkInt(c.listen(fd, options.backlog));
-        if (options.nonblocking) try setFdNonblocking(fd);
-        return .{ .fd = fd };
-    }
-
-    /// The bound port (useful after listening on port 0).
-    /// Whether the kernel spreads new connections over the sockets bound to one port with
-    /// SO_REUSEPORT. Linux does. macOS gives every connection to one of them, so there one
-    /// thread accepts and deals the connections out.
     pub const spreads = is_linux;
 
-    pub fn port(self: Listener) Error!u16 {
-        var sa: c.sockaddr.in = undefined;
-        var len: c.socklen_t = @sizeOf(c.sockaddr.in);
-        _ = try checkInt(c.getsockname(self.fd, @ptrCast(&sa), &len));
-        return std.mem.bigToNative(u16, sa.port);
-    }
-
-    /// Accepts one connection. Returns WouldBlock on a nonblocking listener
-    /// with nothing pending.
-    pub fn accept(self: Listener) Error!Stream {
-        while (true) {
-            const rc = c.accept(self.fd, null, null);
-            if (rc < 0 and c.errno(rc) == .INTR) continue;
-            const fd = try checkInt(rc);
+    pub fn listen(address: Address, options: ListenOptions) Error!Listener {
+        if (is_windows) {
+            const ws = std.os.windows.ws2_32;
+            WinNet.ensureInit();
+            const sock = WinNet.socket(ws.AF.INET, ws.SOCK.STREAM, ws.IPPROTO.TCP);
+            if (sock == WinNet.INVALID_SOCKET) return WinNet.lastErr();
+            errdefer _ = WinNet.closesocket(sock);
+            var one: c_int = 1;
+            _ = WinNet.setsockopt(sock, ws.SOL.SOCKET, ws.SO.REUSEADDR, std.mem.asBytes(&one).ptr, @sizeOf(c_int));
+            const sa = address.toWinSockaddr();
+            if (WinNet.bind(sock, @ptrCast(&sa), @sizeOf(ws.sockaddr.in)) != 0) return WinNet.lastErr();
+            if (WinNet.listen(sock, options.backlog) != 0) return WinNet.lastErr();
+            if (options.nonblocking) try WinNet.setNonblocking(sock);
+            return .{ .fd = sock };
+        } else {
+            const fd = try checkInt(c.socket(c.AF.INET, c.SOCK.STREAM, 0));
             errdefer _ = c.close(fd);
-            try setOpt(fd, c.IPPROTO.TCP, c.TCP.NODELAY, 1);
-            if (is_darwin) try setOpt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, 1);
+            try setOptPosix(fd, c.SOL.SOCKET, c.SO.REUSEADDR, 1);
+            if (options.reuse_port) try setOptPosix(fd, c.SOL.SOCKET, c.SO.REUSEPORT, 1);
+            const sa = address.toPosixSockaddr();
+            _ = try checkInt(c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.in)));
+            _ = try checkInt(c.listen(fd, options.backlog));
+            if (options.nonblocking) try setFdNonblockingPosix(fd);
             return .{ .fd = fd };
         }
     }
 
+    pub fn port(self: Listener) Error!u16 {
+        if (is_windows) {
+            const ws = std.os.windows.ws2_32;
+            var sa: ws.sockaddr.in = undefined;
+            var len: c_int = @sizeOf(ws.sockaddr.in);
+            if (WinNet.getsockname(self.fd, @ptrCast(&sa), &len) != 0) return WinNet.lastErr();
+            return std.mem.bigToNative(u16, sa.port);
+        } else {
+            var sa: c.sockaddr.in = undefined;
+            var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+            _ = try checkInt(c.getsockname(self.fd, @ptrCast(&sa), &len));
+            return std.mem.bigToNative(u16, sa.port);
+        }
+    }
+
+    pub fn accept(self: Listener) Error!Stream {
+        if (is_windows) {
+            const ws = std.os.windows.ws2_32;
+            const sock = WinNet.accept(self.fd, null, null);
+            if (sock == WinNet.INVALID_SOCKET) return WinNet.lastErr();
+            var one: c_int = 1;
+            _ = WinNet.setsockopt(sock, ws.IPPROTO.TCP, ws.TCP.NODELAY, std.mem.asBytes(&one).ptr, @sizeOf(c_int));
+            return .{ .fd = sock };
+        } else {
+            while (true) {
+                const rc = c.accept(self.fd, null, null);
+                if (rc < 0 and c.errno(rc) == .INTR) continue;
+                const fd = try checkInt(rc);
+                errdefer _ = c.close(fd);
+                try setOptPosix(fd, c.IPPROTO.TCP, c.TCP.NODELAY, 1);
+                if (is_bsd) try setOptPosix(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, 1);
+                return .{ .fd = fd };
+            }
+        }
+    }
+
     pub fn close(self: Listener) void {
-        _ = c.close(self.fd);
+        if (is_windows) {
+            _ = WinNet.closesocket(self.fd);
+        } else {
+            _ = c.close(self.fd);
+        }
     }
 };
 
 pub const Stream = struct {
-    fd: c.fd_t,
+    fd: Fd,
 
-    /// Opens a blocking TCP connection (tests and the bench client).
     pub fn connect(address: Address) Error!Stream {
-        const fd = try checkInt(c.socket(c.AF.INET, c.SOCK.STREAM, 0));
-        errdefer _ = c.close(fd);
-        const sa = address.toSockaddr();
-        while (true) {
-            const rc = c.connect(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.in));
-            if (rc < 0 and c.errno(rc) == .INTR) continue;
-            _ = try checkInt(rc);
-            break;
+        if (is_windows) {
+            const ws = std.os.windows.ws2_32;
+            WinNet.ensureInit();
+            const sock = WinNet.socket(ws.AF.INET, ws.SOCK.STREAM, ws.IPPROTO.TCP);
+            if (sock == WinNet.INVALID_SOCKET) return WinNet.lastErr();
+            errdefer _ = WinNet.closesocket(sock);
+            const sa = address.toWinSockaddr();
+            if (WinNet.connect(sock, @ptrCast(&sa), @sizeOf(ws.sockaddr.in)) != 0) return WinNet.lastErr();
+            var one: c_int = 1;
+            _ = WinNet.setsockopt(sock, ws.IPPROTO.TCP, ws.TCP.NODELAY, std.mem.asBytes(&one).ptr, @sizeOf(c_int));
+            return .{ .fd = sock };
+        } else {
+            const fd = try checkInt(c.socket(c.AF.INET, c.SOCK.STREAM, 0));
+            errdefer _ = c.close(fd);
+            const sa = address.toPosixSockaddr();
+            while (true) {
+                const rc = c.connect(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.in));
+                if (rc < 0 and c.errno(rc) == .INTR) continue;
+                _ = try checkInt(rc);
+                break;
+            }
+            try setOptPosix(fd, c.IPPROTO.TCP, c.TCP.NODELAY, 1);
+            if (is_bsd) try setOptPosix(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, 1);
+            return .{ .fd = fd };
         }
-        try setOpt(fd, c.IPPROTO.TCP, c.TCP.NODELAY, 1);
-        if (is_darwin) try setOpt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, 1);
-        return .{ .fd = fd };
     }
 
     pub fn setNonblocking(self: Stream) Error!void {
-        return setFdNonblocking(self.fd);
+        if (is_windows) return WinNet.setNonblocking(self.fd);
+        return setFdNonblockingPosix(self.fd);
     }
 
-    /// Reads up to `buf.len` bytes; 0 means the peer closed.
     pub fn read(self: Stream, buf: []u8) Error!usize {
-        while (true) {
-            const rc = c.read(self.fd, buf.ptr, buf.len);
-            if (rc < 0 and c.errno(rc) == .INTR) continue;
-            return checkSize(rc);
+        if (is_windows) {
+            const n: c_int = @intCast(@min(buf.len, std.math.maxInt(c_int)));
+            const rc = WinNet.recv(self.fd, buf.ptr, n, 0);
+            if (rc < 0) return WinNet.lastErr();
+            return @intCast(rc);
+        } else {
+            while (true) {
+                const rc = c.read(self.fd, buf.ptr, buf.len);
+                if (rc < 0 and c.errno(rc) == .INTR) continue;
+                return checkSize(rc);
+            }
         }
     }
 
     pub fn write(self: Stream, bytes: []const u8) Error!usize {
-        while (true) {
-            const rc = c.write(self.fd, bytes.ptr, bytes.len);
-            if (rc < 0 and c.errno(rc) == .INTR) continue;
-            return checkSize(rc);
+        if (is_windows) {
+            const n: c_int = @intCast(@min(bytes.len, std.math.maxInt(c_int)));
+            const rc = WinNet.send(self.fd, bytes.ptr, n, 0);
+            if (rc < 0) return WinNet.lastErr();
+            return @intCast(rc);
+        } else {
+            while (true) {
+                const rc = c.write(self.fd, bytes.ptr, bytes.len);
+                if (rc < 0 and c.errno(rc) == .INTR) continue;
+                return checkSize(rc);
+            }
         }
     }
 
     pub fn writeAll(self: Stream, bytes: []const u8) Error!void {
-        return writeAllFd(self.fd, bytes);
+        var done: usize = 0;
+        while (done < bytes.len) {
+            done += try self.write(bytes[done..]);
+        }
     }
 
-    /// Writes all buffers with as few syscalls as possible (responses are
-    /// assembled as a list of arena slices and never copied together).
     pub fn writevAll(self: Stream, buffers: []const []const u8) Error!void {
+        if (is_windows) {
+            for (buffers) |b| {
+                if (b.len > 0) try self.writeAll(b);
+            }
+            return;
+        }
         var iov: [16]c.iovec_const = undefined;
         var index: usize = 0;
-        var skip: usize = 0; // bytes of buffers[index] already written
+        var skip: usize = 0;
         while (index < buffers.len) {
             var n: usize = 0;
             var i = index;
@@ -362,9 +523,20 @@ pub const Stream = struct {
         }
     }
 
-    /// One writev call: returns the bytes written (possibly fewer than the
-    /// total) or WouldBlock on a nonblocking socket that cannot take more.
     pub fn writev(self: Stream, buffers: []const []const u8) Error!usize {
+        if (is_windows) {
+            var total: usize = 0;
+            for (buffers) |b| {
+                if (b.len == 0) continue;
+                const n = self.write(b) catch |e| {
+                    if (total > 0 and e == error.WouldBlock) return total;
+                    return e;
+                };
+                total += n;
+                if (n < b.len) break;
+            }
+            return total;
+        }
         var iov: [16]c.iovec_const = undefined;
         var n: usize = 0;
         for (buffers) |b| {
@@ -381,31 +553,45 @@ pub const Stream = struct {
         }
     }
 
-    /// Whether the peer has closed its side, checked without blocking or
-    /// consuming data (a zero-byte peek). Used to cancel work for a client
-    /// that went away.
     pub fn peerClosed(self: Stream) bool {
-        var b: [1]u8 = undefined;
-        const rc = c.recv(self.fd, &b, 1, c.MSG.PEEK | c.MSG.DONTWAIT);
-        if (rc == 0) return true;
-        if (rc < 0) {
-            const e = c.errno(rc);
-            return e != .AGAIN and e != .INTR;
+        if (is_windows) {
+            const ws = std.os.windows.ws2_32;
+            var b: [1]u8 = undefined;
+            const rc = WinNet.recv(self.fd, &b, 1, ws.MSG.PEEK);
+            if (rc == 0) return true;
+            if (rc < 0) return WinNet.WSAGetLastError() != 10035;
+            return false;
+        } else {
+            var b: [1]u8 = undefined;
+            const rc = c.recv(self.fd, &b, 1, c.MSG.PEEK | c.MSG.DONTWAIT);
+            if (rc == 0) return true;
+            if (rc < 0) {
+                const e = c.errno(rc);
+                return e != .AGAIN and e != .INTR;
+            }
+            return false;
         }
-        return false;
     }
 
     pub fn shutdownWrite(self: Stream) void {
-        _ = c.shutdown(self.fd, 1);
+        if (is_windows) {
+            _ = WinNet.shutdown(self.fd, 1);
+        } else {
+            _ = c.shutdown(self.fd, 1);
+        }
     }
 
     pub fn close(self: Stream) void {
-        _ = c.close(self.fd);
+        if (is_windows) {
+            _ = WinNet.closesocket(self.fd);
+        } else {
+            _ = c.close(self.fd);
+        }
     }
 };
 
 // ---------------------------------------------------------------------------
-// Readiness polling (kqueue on macOS, epoll on Linux)
+// Readiness polling (kqueue on macOS/FreeBSD, epoll on Linux, WSAPoll on Windows)
 // ---------------------------------------------------------------------------
 
 pub const Interest = enum { read, write };
@@ -417,41 +603,130 @@ pub const Event = struct {
     hangup: bool,
 };
 
-/// A way to wake a thread that waits in a poller: the reading end is armed there.
 pub const Pipe = struct {
-    read_fd: c.fd_t,
-    write_fd: c.fd_t,
+    read_fd: Fd,
+    write_fd: Fd,
 
     pub fn init() Error!Pipe {
-        var fds: [2]c.fd_t = undefined;
-        _ = try checkInt(c.pipe(&fds));
-        errdefer {
-            _ = c.close(fds[0]);
-            _ = c.close(fds[1]);
+        if (is_windows) {
+            const listener = try Listener.listen(.loopback_any_port, .{});
+            defer listener.close();
+            const p = try listener.port();
+            const w = try Stream.connect(Address.loopback(p));
+            errdefer w.close();
+            const r = try listener.accept();
+            errdefer r.close();
+            try r.setNonblocking();
+            try w.setNonblocking();
+            return .{ .read_fd = r.fd, .write_fd = w.fd };
+        } else {
+            var fds: [2]c.fd_t = undefined;
+            _ = try checkInt(c.pipe(&fds));
+            errdefer {
+                _ = c.close(fds[0]);
+                _ = c.close(fds[1]);
+            }
+            try setFdNonblockingPosix(fds[0]);
+            try setFdNonblockingPosix(fds[1]);
+            return .{ .read_fd = fds[0], .write_fd = fds[1] };
         }
-        try setFdNonblocking(fds[0]);
-        try setFdNonblocking(fds[1]);
-        return .{ .read_fd = fds[0], .write_fd = fds[1] };
     }
 
     pub fn deinit(self: Pipe) void {
-        _ = c.close(self.read_fd);
-        _ = c.close(self.write_fd);
+        if (is_windows) {
+            _ = WinNet.closesocket(self.read_fd);
+            _ = WinNet.closesocket(self.write_fd);
+        } else {
+            _ = c.close(self.read_fd);
+            _ = c.close(self.write_fd);
+        }
     }
 
-    /// A pipe that is full has woken its reader already.
     pub fn wake(self: Pipe) void {
         const byte = [1]u8{1};
-        _ = c.write(self.write_fd, &byte, 1);
+        if (is_windows) {
+            _ = WinNet.send(self.write_fd, &byte, 1, 0);
+        } else {
+            _ = c.write(self.write_fd, &byte, 1);
+        }
     }
 
     pub fn drain(self: Pipe) void {
         var buf: [64]u8 = undefined;
-        while (c.read(self.read_fd, &buf, buf.len) > 0) {}
+        if (is_windows) {
+            while (WinNet.recv(self.read_fd, &buf, buf.len, 0) > 0) {}
+        } else {
+            while (c.read(self.read_fd, &buf, buf.len) > 0) {}
+        }
     }
 };
 
-pub const Poller = struct {
+pub const Poller = if (is_windows) struct {
+    const Entry = struct { fd: Fd, token: u64, interest: Interest };
+
+    entries: std.ArrayList(Entry) = .empty,
+    gpa: std.mem.Allocator = std.heap.smp_allocator,
+
+    pub fn init() Error!Poller {
+        WinNet.ensureInit();
+        return .{};
+    }
+
+    pub fn deinit(self: *Poller) void {
+        self.entries.deinit(self.gpa);
+    }
+
+    pub fn arm(self: *Poller, fd: Fd, token: u64, interest: Interest) Error!void {
+        for (self.entries.items) |*e| {
+            if (e.fd == fd) {
+                e.token = token;
+                e.interest = interest;
+                return;
+            }
+        }
+        self.entries.append(self.gpa, .{ .fd = fd, .token = token, .interest = interest }) catch return error.OutOfMemory;
+    }
+
+    pub fn wait(self: *Poller, out: []Event, timeout_ms: ?u32) Error![]Event {
+        if (out.len == 0 or self.entries.items.len == 0) {
+            if (timeout_ms) |ms| sleepMs(ms);
+            return out[0..0];
+        }
+        var pfds = self.gpa.alloc(WinNet.WSAPOLLFD, self.entries.items.len) catch return error.OutOfMemory;
+        defer self.gpa.free(pfds);
+        for (self.entries.items, 0..) |e, i| {
+            pfds[i] = .{
+                .fd = e.fd,
+                .events = if (e.interest == .read) WinNet.POLLRDNORM else WinNet.POLLWRNORM,
+                .revents = 0,
+            };
+        }
+        const t: c_int = if (timeout_ms) |ms| @intCast(ms) else -1;
+        const rc = WinNet.WSAPoll(pfds.ptr, @intCast(pfds.len), t);
+        if (rc < 0) return WinNet.lastErr();
+        if (rc == 0) return out[0..0];
+
+        var count: usize = 0;
+        var write_idx: usize = 0;
+        for (self.entries.items, 0..) |e, i| {
+            const rev = pfds[i].revents;
+            if (rev != 0 and count < out.len) {
+                out[count] = .{
+                    .token = e.token,
+                    .readable = (rev & WinNet.POLLRDNORM) != 0,
+                    .writable = (rev & WinNet.POLLWRNORM) != 0,
+                    .hangup = (rev & (WinNet.POLLHUP | WinNet.POLLERR | WinNet.POLLNVAL)) != 0,
+                };
+                count += 1;
+            } else {
+                self.entries.items[write_idx] = e;
+                write_idx += 1;
+            }
+        }
+        self.entries.items.len = write_idx;
+        return out[0..count];
+    }
+} else struct {
     fd: c.fd_t,
 
     pub fn init() Error!Poller {
@@ -466,7 +741,6 @@ pub const Poller = struct {
         _ = c.close(self.fd);
     }
 
-    /// Registers `fd` for one-shot readiness. Re-arm after handling an event.
     pub fn arm(self: Poller, fd: c.fd_t, token: u64, interest: Interest) Error!void {
         if (is_linux) {
             const linux = std.os.linux;
@@ -492,7 +766,6 @@ pub const Poller = struct {
         }
     }
 
-    /// Waits for events. `timeout_ms` null blocks. Returns the events filled.
     pub fn wait(self: Poller, out: []Event, timeout_ms: ?u32) Error![]Event {
         if (out.len == 0) return out[0..0];
         if (is_linux) {
@@ -537,16 +810,14 @@ pub const Poller = struct {
 // Process signals and sleeping
 // ---------------------------------------------------------------------------
 
-/// Set once SIGINT or SIGTERM arrives after `installTerminationHandler`.
 pub var termination_requested: std.atomic.Value(bool) = .init(false);
 
 fn onTerminate(_: c.SIG) callconv(.c) void {
     termination_requested.store(true, .release);
 }
 
-/// Routes SIGINT and SIGTERM to `termination_requested` (for graceful
-/// shutdown) and ignores SIGPIPE (writes to closed sockets return errors).
 pub fn installTerminationHandler() void {
+    if (is_windows) return;
     var act: c.Sigaction = std.mem.zeroes(c.Sigaction);
     act.handler = .{ .handler = onTerminate };
     _ = c.sigemptyset(&act.mask);
@@ -559,8 +830,12 @@ pub fn installTerminationHandler() void {
 }
 
 pub fn sleepMs(ms: u64) void {
-    var ts: c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
-    while (c.nanosleep(&ts, &ts) != 0) {}
+    if (is_windows) {
+        WinNet.Sleep(@intCast(@min(ms, std.math.maxInt(u32))));
+    } else {
+        var ts: c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
+        while (c.nanosleep(&ts, &ts) != 0) {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -641,7 +916,7 @@ test "poller reports a readable connection" {
     defer listener.close();
     try testing.expectError(error.WouldBlock, listener.accept());
 
-    const poller = try Poller.init();
+    var poller = try Poller.init();
     defer poller.deinit();
     try poller.arm(listener.fd, 7, .read);
 
