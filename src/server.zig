@@ -29,6 +29,8 @@ pub const Request = struct {
     query: []const QueryParam,
     headers: []const Header,
     body: []const u8,
+    /// If set, consume the body through Later.bodyReader instead.
+    streaming: bool = false,
     keep_alive: bool,
 
     /// Case-insensitive header lookup.
@@ -69,6 +71,7 @@ pub const Ctx = struct {
     /// Where the request came from, when a worker runs the handler.
     origin: ?Origin = null,
     deferred: ?*Later = null,
+    upload: ?Upload = null,
 
     const Origin = struct { worker: *Worker, conn: *Conn, slot: usize };
 
@@ -90,6 +93,9 @@ pub const Ctx = struct {
             .arena = worker.spare_arenas.pop() orelse .init(gpa, .{ .cap_bytes = worker.server.config.arena_cap_bytes }),
             .res = undefined,
             .done = worker.done,
+            .upload = self.upload,
+            .deadline = self.deadline,
+            .stopping = &worker.server.stopping,
             .conn = origin.conn,
             .slot = origin.slot,
         };
@@ -107,6 +113,10 @@ pub const Ctx = struct {
 
 /// An answer that is given after the handler has returned, by any thread. See `Ctx.later`.
 pub const Later = struct {
+    upload: ?Upload = null,
+    deadline: io.Deadline = .none,
+    stopping: ?*const std.atomic.Value(bool) = null,
+
     arena: arena_mod.Arena,
     res: Response,
     done: *Done,
@@ -118,6 +128,32 @@ pub const Later = struct {
     streamed: bool = false,
     next: ?*Later = null,
 
+    pub fn cancelled(self: *const Later) bool {
+        return self.deadline.expired() or (self.stopping != null and self.stopping.?.load(.acquire)) or self.conn.stream.peerClosed();
+    }
+
+    /// Call once from the deferred handler. The returned reader borrows the
+    /// buffered request prefix and owns the remaining socket reads until finish.
+    pub fn bodyReader(self: *Later) !*std.Io.Reader {
+        const body = self.upload orelse return error.NotStreaming;
+        if (body.opened) return error.AlreadyReading;
+        const a = self.allocator();
+        const state = try a.create(BodyReader);
+        state.* = .{
+            .later = self,
+            .prefix = body.prefix,
+            .budget = body.max_bytes,
+            .raw = .{ .buffer = try a.alloc(u8, 16384), .seek = 0, .end = 0, .vtable = &.{ .stream = BodyReader.receive } },
+            .http = undefined,
+            .framed = undefined,
+            .interface = .{ .buffer = try a.alloc(u8, 32768), .seek = 0, .end = 0, .vtable = &.{ .stream = BodyReader.read } },
+        };
+        state.http = .{ .in = &state.raw, .interface = undefined, .state = .received_head, .max_head_len = 16384, .side = .request };
+        state.framed = state.http.bodyReader(try a.alloc(u8, 8192), if (body.chunked) .chunked else .none, body.length);
+        self.upload.?.opened = true;
+        return &state.interface;
+    }
+
     /// Memory that lasts until the answer is sent.
     pub fn allocator(self: *Later) Allocator {
         return self.arena.allocator();
@@ -126,6 +162,7 @@ pub const Later = struct {
     fn writeStreamAll(self: *Later, bytes: []const u8) io.Error!void {
         var off: usize = 0;
         while (off < bytes.len) {
+            if (self.deadline.expired() or (self.stopping != null and self.stopping.?.load(.acquire))) return error.BrokenPipe;
             const n = self.conn.stream.write(bytes[off..]) catch |e| switch (e) {
                 error.WouldBlock => {
                     io.sleepMs(1);
@@ -156,7 +193,6 @@ pub const Later = struct {
             ) catch return error.InvalidArgument;
         try self.writeStreamAll(head);
         self.streamed = true;
-        self.keep_alive = false;
     }
 
     /// Writes one HTTP/1.1 chunked payload frame after `beginSse`.
@@ -193,7 +229,6 @@ pub const Later = struct {
         if (self.streamed) {
             self.writeStreamAll("0\r\n\r\n") catch {};
         }
-        self.keep_alive = false;
         self.finish();
     }
 
@@ -207,6 +242,62 @@ pub const Later = struct {
         done.head = self;
         // Under the lock, so that the pipe is not closed between the two.
         done.pipe.wake();
+    }
+};
+
+const Upload = struct {
+    prefix: []const u8,
+    length: usize,
+    max_bytes: usize,
+    chunked: bool,
+    opened: bool = false,
+    too_large: bool = false,
+};
+
+const BodyReader = struct {
+    later: *Later,
+    prefix: []const u8,
+    budget: usize,
+    raw: std.Io.Reader,
+    http: std.http.Reader,
+    framed: *std.Io.Reader,
+    interface: std.Io.Reader,
+
+    fn receive(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *BodyReader = @fieldParentPtr("raw", r);
+        if (self.prefix.len != 0) {
+            const n = try w.write(self.prefix[0..limit.minInt(self.prefix.len)]);
+            self.prefix = self.prefix[n..];
+            return n;
+        }
+        var bytes: [16384]u8 = undefined;
+        while (true) {
+            if (self.later.deadline.expired() or self.later.stopping.?.load(.acquire)) return error.ReadFailed;
+            const n = self.later.conn.stream.read(limit.slice(&bytes)) catch |err| switch (err) {
+                error.WouldBlock => {
+                    io.sleepMs(1);
+                    continue;
+                },
+                else => return error.ReadFailed,
+            };
+            // A complete transfer ends in the framing layer. Socket EOF
+            // while that layer still needs bytes is a truncated upload.
+            if (n == 0) return error.ReadFailed;
+            try w.writeAll(bytes[0..n]);
+            return n;
+        }
+    }
+
+    fn read(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *BodyReader = @fieldParentPtr("interface", r);
+        if (self.budget == 0) {
+            _ = try self.framed.takeByte();
+            self.later.upload.?.too_large = true;
+            return error.ReadFailed;
+        }
+        const n = try self.framed.stream(w, .limited(limit.minInt(self.budget)));
+        self.budget -= n;
+        return n;
     }
 };
 
@@ -240,6 +331,9 @@ pub const Config = struct {
     /// Aggregate capacity of all connection input buffers, including requests
     /// held by deferred handlers. Zero disables shared accounting.
     max_buffered_bytes: usize = 0,
+    /// Opt in selected requests for streaming, including chunked transfer.
+    /// Streamed uploads use a dedicated connection that closes after response.
+    stream_body: ?*const fn (Method, []const u8, []const u8) bool = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -256,11 +350,19 @@ pub const Head = struct {
     content_length: usize,
     keep_alive: bool,
     expect_continue: bool,
+    content_type: []const u8 = "",
+    chunked: bool = false,
+    streaming: bool = false,
 };
 
 /// Parses a request head from the start of `buf`. Returns null when the
 /// head is not complete yet.
 pub fn parseHead(buf: []const u8, max_header: usize, max_body: usize) ParseError!?Head {
+    return parseRequest(buf, max_header, max_body, null);
+}
+
+fn parseRequest(buf: []const u8, max_header: usize, max_body: usize, selector: ?*const fn (Method, []const u8, []const u8) bool) ParseError!?Head {
+    var length_set = false;
     const end = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse {
         if (buf.len > max_header) return error.HeaderTooLarge;
         return null;
@@ -286,10 +388,18 @@ pub fn parseHead(buf: []const u8, max_header: usize, max_body: usize) ParseError
         const name = std.mem.trim(u8, h[0..colon], " \t");
         const value = std.mem.trim(u8, h[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            if (length_set or head.chunked or value.len == 0) return error.BadRequest;
+            for (value) |c| if (!std.ascii.isDigit(c)) return error.BadRequest;
+            length_set = true;
             head.content_length = std.fmt.parseInt(usize, value, 10) catch return error.BadRequest;
             if (head.content_length > max_body) return error.BodyTooLarge;
         } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            if (!std.ascii.eqlIgnoreCase(value, "identity")) return error.Unsupported;
+            if (std.ascii.eqlIgnoreCase(value, "chunked")) {
+                if (length_set or head.chunked or http10) return error.BadRequest;
+                head.chunked = true;
+            } else if (!std.ascii.eqlIgnoreCase(value, "identity")) return error.Unsupported;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+            head.content_type = value;
         } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
             if (std.ascii.eqlIgnoreCase(value, "close")) head.keep_alive = false;
             if (std.ascii.eqlIgnoreCase(value, "keep-alive")) head.keep_alive = true;
@@ -297,6 +407,9 @@ pub fn parseHead(buf: []const u8, max_header: usize, max_body: usize) ParseError
             if (std.ascii.eqlIgnoreCase(value, "100-continue")) head.expect_continue = true;
         }
     }
+    if (selector) |select| head.streaming = select(head.method, head.target, head.content_type);
+    if (head.chunked and !head.streaming) return error.Unsupported;
+    if (head.streaming) head.keep_alive = false;
     return head;
 }
 
@@ -430,6 +543,7 @@ const Conn = struct {
     read_deadline: io.Deadline = .none,
     close_after_flush: bool = false,
     sent_continue: bool = false,
+    buffered_target: usize = 0,
     /// Its request is being answered by another thread: nothing is read or dropped meanwhile.
     awaiting: bool = false,
 };
@@ -872,7 +986,7 @@ const Worker = struct {
     /// Reads everything available. Returns false once the peer has closed.
     fn readAvailable(self: *Worker, conn: *Conn) bool {
         const cfg = self.server.config;
-        const cap = cfg.max_header_bytes +| cfg.max_body_bytes +| 1;
+        const cap = if (cfg.stream_body != null) @max(conn.buffered_target, cfg.max_header_bytes +| 1) else cfg.max_header_bytes +| cfg.max_body_bytes +| 1;
         while (true) {
             const available = cap -| conn.in.items.len;
             if (available == 0) return true;
@@ -902,7 +1016,7 @@ const Worker = struct {
     fn processRequests(self: *Worker, conn: *Conn) !void {
         const cfg = self.server.config;
         while (conn.in.items.len > 0 and conn.pending.count == 0 and !conn.awaiting) {
-            const head = parseHead(conn.in.items, cfg.max_header_bytes, cfg.max_body_bytes) catch |e| {
+            const head = parseRequest(conn.in.items, cfg.max_header_bytes, cfg.max_body_bytes, cfg.stream_body) catch |e| {
                 const status: u16 = switch (e) {
                     error.HeaderTooLarge => 431,
                     error.BodyTooLarge => 413,
@@ -915,14 +1029,16 @@ const Worker = struct {
                 conn.in.clearRetainingCapacity();
                 return;
             } orelse return;
-            const total = head.head_len + head.content_length;
-            if (conn.in.items.len < total) {
+            const total = if (head.streaming) conn.in.items.len else head.head_len + head.content_length;
+            conn.buffered_target = total;
+            if (conn.in.items.len < total or head.streaming) {
                 if (head.expect_continue and !conn.sent_continue) {
                     conn.sent_continue = true;
                     try self.queue(conn, &.{"HTTP/1.1 100 Continue\r\n\r\n"}, false);
                 }
-                return;
+                if (!head.streaming or conn.pending.count != 0) return;
             }
+            conn.buffered_target = 0;
             conn.sent_continue = false;
             try self.handleOne(conn, head);
             if (conn.awaiting) return;
@@ -952,7 +1068,8 @@ const Worker = struct {
             .path = if (q) |i| head.target[0..i] else head.target,
             .query = try parseQuery(a, if (q) |i| head.target[i + 1 ..] else ""),
             .headers = try collectHeaders(a, buf, head),
-            .body = buf[head.head_len .. head.head_len + head.content_length],
+            .streaming = head.streaming,
+            .body = if (head.streaming) "" else buf[head.head_len .. head.head_len + head.content_length],
             .keep_alive = head.keep_alive,
         };
         var res: Response = .{ .gpa = a };
@@ -962,11 +1079,12 @@ const Worker = struct {
             .scratch = &self.scratch,
             .stream = conn.stream,
             .deadline = if (self.server.config.request_timeout_ms) |ms| io.Deadline.fromNowMs(ms) else .none,
+            .upload = if (head.streaming) .{ .prefix = buf[head.head_len..], .length = head.content_length, .chunked = head.chunked, .max_bytes = self.server.config.max_body_bytes } else null,
             .origin = .{ .worker = self, .conn = conn, .slot = conn.slot },
         };
         self.server.handler.handle(self.server.handler.context, &ctx, &req, &res);
         if (ctx.deferred) |later| {
-            later.total = head.head_len + head.content_length;
+            later.total = if (head.streaming) buf.len else head.head_len + head.content_length;
             later.keep_alive = head.keep_alive;
             later.head_only = req.method == .HEAD;
             conn.awaiting = true;
@@ -1480,4 +1598,41 @@ test "aggregate input reservations reject excess and release on close" {
         try testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 503"));
     }
     try testing.expectEqual(0, server.buffered.load(.monotonic));
+}
+
+test "deferred body reader decodes framed uploads and enforces decoded length" {
+    const H = struct {
+        fn select(_: Method, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+        fn handle(_: *anyopaque, ctx: *Ctx, _: *const Request, _: *Response) void {
+            const later = ctx.later() orelse return;
+            defer later.finish();
+            const reader = later.bodyReader() catch unreachable;
+            var buf: [32]u8 = undefined;
+            const n = reader.readSliceShort(&buf) catch {
+                later.res.status = if (later.upload.?.too_large) 413 else 400;
+                return;
+            };
+            later.res.writeBody(buf[0..n]) catch unreachable;
+        }
+    };
+    var dummy: u8 = 0;
+    var server = Server.init(testing.allocator, .{ .threads = 1, .address = .loopback_any_port, .max_body_bytes = 5, .stream_body = H.select }, .{ .context = &dummy, .handle = H.handle });
+    try server.start();
+    defer server.stop();
+    for ([_][]const u8{ "Content-Length: 5\r\n\r\nhello", "Transfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n6\r\nhello!\r\n0\r\n\r\n" }, 0..) |payload, i| {
+        const client = try io.Stream.connect(.loopback(server.port));
+        defer client.close();
+        try client.writeAll("POST / HTTP/1.1\r\n");
+        try client.writeAll(payload);
+        var buf: [512]u8 = undefined;
+        var used: usize = 0;
+        while (used < buf.len) {
+            const n = try client.read(buf[used..]);
+            if (n == 0) break;
+            used += n;
+        }
+        if (i == 2) try testing.expect(std.mem.startsWith(u8, buf[0..used], "HTTP/1.1 413")) else try testing.expect(std.mem.endsWith(u8, buf[0..used], "hello"));
+    }
 }
